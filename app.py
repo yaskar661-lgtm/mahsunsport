@@ -3,7 +3,7 @@ import re
 import threading
 import time
 import warnings
-from flask import Flask, Response, abort, jsonify, redirect, request
+from flask import Flask, jsonify, redirect, request
 import requests
 import urllib3
 
@@ -25,11 +25,10 @@ M3U8_HEADER = """#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=5500000,AVERAGE-BANDWIDTH=8976000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",FRAME-RATE=25"""
 
 BASE_PATTERN = "https://mahsunsports{}.xyz"
+FALLBACK_PATTERN = "https://andro.evrenesoglu{}.click"
 TEST_CHANNEL = "androstreamlivebs1"
 CACHE_TTL_SECONDS = 120  # 2 dakika
 
-# İsteğe bağlı: sadece /playlist.m3u8 uç noktası için kullanılır;
-# /stream/<slug> uç noktası listede olmayan tüm slug'ları da kabul eder.
 DEFAULT_CHANNELS = [
     "androstreamlivebiraz1", "androstreamlivebs1", "androstreamlivebs2", "androstreamlivebs3",
     "androstreamlivebs4", "androstreamlivebs5", "androstreamlivebsm1", "androstreamlivebsm2",
@@ -51,37 +50,59 @@ SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class StreamCache:
-    """2 dakikalık TTL ile aktif domain ve yayın sunucusunu thread-safe tutar."""
+    """2 dakikalık TTL ile aktif kaynak/sunucu veya yedek URL'yi thread-safe tutar."""
 
     def __init__(self, ttl: int = CACHE_TTL_SECONDS):
         self.ttl = ttl
         self._lock = threading.Lock()
         self._active_site: str | None = None
         self._active_server: str | None = None
+        self._fallback_base: str | None = None
         self._expires_at: float = 0.0
 
-    def get(self) -> tuple[str | None, str | None, float]:
+    def get(self) -> tuple[str | None, str | None, str | None, float]:
         with self._lock:
             now = time.monotonic()
-            if self._active_server and now < self._expires_at:
-                return self._active_site, self._active_server, self._expires_at - now
-            return None, None, 0.0
+            if (self._active_server or self._fallback_base) and now < self._expires_at:
+                return (
+                    self._active_site,
+                    self._active_server,
+                    self._fallback_base,
+                    self._expires_at - now,
+                )
+            return None, None, None, 0.0
 
-    def set(self, active_site: str, active_server: str) -> None:
+    def set_primary(self, active_site: str, active_server: str) -> None:
         with self._lock:
             self._active_site = active_site
             self._active_server = active_server
+            self._fallback_base = None
+            self._expires_at = time.monotonic() + self.ttl
+
+    def set_fallback(self, fallback_base: str) -> None:
+        with self._lock:
+            self._active_site = fallback_base
+            self._active_server = None
+            self._fallback_base = fallback_base
             self._expires_at = time.monotonic() + self.ttl
 
     def status(self) -> dict:
         with self._lock:
             remaining = max(0.0, self._expires_at - time.monotonic())
+            active = remaining > 0 and bool(self._active_server or self._fallback_base)
+            mode = (
+                "primary" if (active and self._active_server)
+                else "fallback" if (active and self._fallback_base)
+                else "none"
+            )
             return {
-                "cached": remaining > 0 and self._active_server is not None,
+                "cached": active,
+                "mode": mode,
                 "remaining_seconds": round(remaining, 1),
                 "ttl_seconds": self.ttl,
                 "active_site": self._active_site,
                 "active_server": self._active_server,
+                "fallback_base": self._fallback_base,
             }
 
 
@@ -150,7 +171,7 @@ def test_server(server: str, referer: str) -> str | None:
     return None
 
 
-def discover_active_server() -> tuple[str | None, str | None]:
+def discover_primary_server() -> tuple[str | None, str | None]:
     active_site = None
     servers = []
 
@@ -180,24 +201,110 @@ def discover_active_server() -> tuple[str | None, str | None]:
     return active_site, None
 
 
-def get_or_refresh_server(force_refresh: bool = False) -> tuple[str | None, str | None, float]:
-    if not force_refresh:
-        site, server, ttl_left = stream_cache.get()
-        if server:
-            return site, server, ttl_left
+def _is_active_fallback_response(resp: requests.Response, expect_m3u8: bool) -> bool:
+    if resp.status_code != 200:
+        return False
+    body = resp.text.lstrip()
+    if expect_m3u8:
+        return "#EXTM3U" in body or "#EXT-X-STREAM-INF" in body or ".ts" in body or ".m3u8" in body
+    return len(body) > 0
 
-    # Aynı anda gelen birden fazla istekte keşfi tek seferde çalıştır
+
+def _candidate_fallback_urls(base_url: str, channel_slug: str) -> list[tuple[str, bool]]:
+    base = base_url.rstrip("/")
+    slug = channel_slug if channel_slug.endswith(".m3u8") else f"{channel_slug}.m3u8"
+    return [
+        (f"{base}/{slug}", True),
+        (f"{base}/checklist/{slug}", True),
+        (base, False),
+    ]
+
+
+def check_fallback_domain(number: int, channel_slug: str) -> tuple[str, str] | None:
+    base_url = FALLBACK_PATTERN.format(number)
+    for candidate_url, expect_m3u8 in _candidate_fallback_urls(base_url, channel_slug):
+        try:
+            resp = requests.get(
+                candidate_url,
+                headers={**HEADERS, "Referer": f"{base_url}/"},
+                timeout=2.5,
+                verify=False,
+                allow_redirects=True,
+            )
+            if _is_active_fallback_response(resp, expect_m3u8):
+                return base_url, resp.url
+        except requests.RequestException:
+            continue
+    return None
+
+
+def discover_fallback_domain(channel_slug: str) -> tuple[str | None, str | None]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=25) as executor:
+        futures = [
+            executor.submit(check_fallback_domain, num, channel_slug)
+            for num in range(100, 201)
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            result = future.result()
+            if result:
+                fallback_base, resolved_url = result
+                for f in futures:
+                    f.cancel()
+                return fallback_base, resolved_url
+    return None, None
+
+
+def resolve_target_url(channel_slug: str, force_refresh: bool = False) -> tuple[str | None, str | None, float]:
+    if not force_refresh:
+        site, server, fallback_base, ttl_left = stream_cache.get()
+        if server:
+            return site, build_m3u8_url(server, channel_slug), ttl_left
+        if fallback_base:
+            for candidate_url, expect_m3u8 in _candidate_fallback_urls(fallback_base, channel_slug):
+                try:
+                    resp = requests.get(
+                        candidate_url,
+                        headers={**HEADERS, "Referer": f"{fallback_base}/"},
+                        timeout=2.5,
+                        verify=False,
+                        allow_redirects=True,
+                    )
+                    if _is_active_fallback_response(resp, expect_m3u8):
+                        return fallback_base, resp.url, ttl_left
+                except requests.RequestException:
+                    continue
+
     with _discovery_lock:
         if not force_refresh:
-            site, server, ttl_left = stream_cache.get()
+            site, server, fallback_base, ttl_left = stream_cache.get()
             if server:
-                return site, server, ttl_left
+                return site, build_m3u8_url(server, channel_slug), ttl_left
+            if fallback_base:
+                for candidate_url, expect_m3u8 in _candidate_fallback_urls(fallback_base, channel_slug):
+                    try:
+                        resp = requests.get(
+                            candidate_url,
+                            headers={**HEADERS, "Referer": f"{fallback_base}/"},
+                            timeout=2.5,
+                            verify=False,
+                            allow_redirects=True,
+                        )
+                        if _is_active_fallback_response(resp, expect_m3u8):
+                            return fallback_base, resp.url, ttl_left
+                    except requests.RequestException:
+                        continue
 
-        site, server = discover_active_server()
+        site, server = discover_primary_server()
         if site and server:
-            stream_cache.set(site, server)
-            _, _, ttl_left = stream_cache.get()
-            return site, server, ttl_left
+            stream_cache.set_primary(site, server)
+            _, _, _, ttl_left = stream_cache.get()
+            return site, build_m3u8_url(server, channel_slug), ttl_left
+
+        fallback_base, resolved_url = discover_fallback_domain(channel_slug)
+        if fallback_base and resolved_url:
+            stream_cache.set_fallback(fallback_base)
+            _, _, _, ttl_left = stream_cache.get()
+            return fallback_base, resolved_url, ttl_left
 
     return None, None, 0.0
 
@@ -207,31 +314,30 @@ def normalize_slug(raw_slug: str) -> str:
     if slug.endswith(".m3u8"):
         slug = slug[:-5]
     if not slug or not SAFE_SLUG_RE.match(slug):
+        from flask import abort
         abort(400, description="Geçersiz kanal slug değeri.")
     return slug
 
 
 @app.route("/stream/<path:slug>")
 def stream_redirect(slug: str):
-    """Her türlü kanal slug'ını kabul eder ve aktif .m3u8 URL'sine 302 yönlendirir."""
+    """Aktif m3u8 servisini bulur; bulunamazsa 100-200 arası fallback tarayıp 302 yönlendirir."""
     channel_slug = normalize_slug(slug)
     force = request.args.get("refresh") in {"1", "true", "yes"}
 
-    active_site, active_server, ttl_left = get_or_refresh_server(force_refresh=force)
-    if not active_server:
+    active_source, target_url, ttl_left = resolve_target_url(channel_slug, force_refresh=force)
+    if not target_url:
         return jsonify({
-            "error": "Aktif yayın sunucusu bulunamadı.",
+            "error": "Aktif yayın sunucusu ve yedek adres bulunamadı.",
             "cache": stream_cache.status(),
         }), 502
 
-    target_url = build_m3u8_url(active_server, channel_slug)
     resp = redirect(target_url, code=302)
     resp.headers["Cache-Control"] = f"private, max-age={int(max(1, ttl_left))}"
     resp.headers["X-Cache-TTL-Remaining"] = f"{ttl_left:.1f}s"
-    if active_site:
-        resp.headers["X-Active-Site"] = active_site
+    if active_source:
+        resp.headers["X-Active-Site"] = active_source
     return resp
-
 
 
 @app.route("/status")
