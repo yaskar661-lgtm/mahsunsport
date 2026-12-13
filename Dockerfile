@@ -7,4 +7,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-CMD ["gunicorn", "--bind", "0.0.0.0:10000", "-w", "1", "--timeout", "120", "app:app"]
+ENV PYTHONUNBUFFERED=1
+
+CMD gunicorn --bind 0.0.0.0:${PORT:-10000} -w 1 --timeout 120 app:app
